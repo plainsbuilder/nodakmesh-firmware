@@ -18,7 +18,16 @@
 #define TDECK_PIN_TFT_CS    12
 #define TDECK_PIN_SD_CS     39
 #define TDECK_PIN_TB_CLICK   0   // trackball press (also BOOT)
+#define TDECK_PIN_TB_UP      3   // trackball: one pin pulses per direction
+#define TDECK_PIN_TB_DOWN   15
+#define TDECK_PIN_TB_LEFT    1
+#define TDECK_PIN_TB_RIGHT   2
 #define TDECK_KB_ADDR     0x55
+
+// pulses counted per direction since the last readTrackball()
+struct TrackballPulses {
+  uint16_t up, down, left, right;
+};
 
 class TDeckLvglBoard : public ESP32Board {
 public:
@@ -30,8 +39,11 @@ public:
     return "LilyGo T-Deck";
   }
 
-  // trackball click doubles as the screen-lock button
+  // trackball click: short press selects, long press locks the screen
   bool readWakeButton() { return digitalRead(TDECK_PIN_TB_CLICK) == LOW; }
+
+  // pulses since the last call, then resets the counters
+  TrackballPulses readTrackball();
 
   // next ASCII key from the keyboard, or 0 if none / keyboard absent
   uint8_t readKeyboard();

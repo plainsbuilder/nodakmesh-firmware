@@ -34,7 +34,7 @@ void buildSplash() {
   lv_obj_align(title, LV_ALIGN_CENTER, 0, -26);
 
   lv_obj_t* sub = lv_label_create(splash_scr);
-  lv_label_set_text(sub, "Wio Tracker L2 Pro");
+  lv_label_set_text(sub, UI_DEVICE_NAME);
   lv_obj_set_style_text_color(sub, lv_color_hex(COL_TXT), 0);
   lv_obj_align(sub, LV_ALIGN_CENTER, 0, 2);
 
@@ -143,9 +143,9 @@ static void about_open_cb(lv_event_t* e) {
   char buf[640];
   snprintf(buf, sizeof(buf),
 #ifdef STANDALONE_NO_BT
-    "MeshCore %s (%s)\nWio Tracker L2 Pro - standalone (no Bluetooth)\n\n"
+    "MeshCore %s (%s)\n" UI_DEVICE_NAME " - standalone (no Bluetooth)\n\n"
 #else
-    "MeshCore %s (%s)\nWio Tracker L2 Pro - standalone + Bluetooth\n\n"
+    "MeshCore %s (%s)\n" UI_DEVICE_NAME " - standalone + Bluetooth\n\n"
 #endif
     "Node: %s\nPublic key:\n%.32s\n%.32s\n\n"
     "Legend\n"
@@ -187,7 +187,9 @@ static void wiz_preset_cb(lv_event_t* e) { wizSelectPreset((int)(intptr_t) lv_ev
 
 // keyboard up: drop the hint and lift the field into the clear band above the keys
 static void wizNameKbShown(bool shown) {
-  if (shown) {
+  if (shown && !KB_ON_SCREEN) {
+    lv_obj_remove_flag(wiz_kb, LV_OBJ_FLAG_HIDDEN);   // invisible; just routes the keys
+  } else if (shown) {
     lv_obj_add_flag(wiz_name_hint, LV_OBJ_FLAG_HIDDEN);
     lv_obj_align(wiz_name_ta, LV_ALIGN_TOP_MID, 0, 0);
     lv_obj_remove_flag(wiz_kb, LV_OBJ_FLAG_HIDDEN);

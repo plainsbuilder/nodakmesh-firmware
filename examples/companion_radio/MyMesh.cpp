@@ -940,6 +940,18 @@ MyMesh::MyMesh(mesh::Radio &radio, mesh::RNG &rng, mesh::RTCClock &rtc, SimpleMe
   _prefs.rx_boosted_gain = 1; // enabled by default
 #endif
 #endif
+
+  // PowerSaving variant (IoTThinks EasySkyMesh): off unless the board opts
+  // in. Applies to new installs and to existing ones without these keys yet.
+#ifdef POWERSAVING_DEFAULT_ON
+  _prefs.powersaving_enabled = 1;
+  _prefs.rxps.enabled = 1;
+#else
+  _prefs.powersaving_enabled = 0;
+  _prefs.rxps.enabled = 0;
+#endif
+  _prefs.rxps.level = RX_POWERSAVING_BALANCED_LEVEL;   // 6
+  _prefs.rxps.preamble = RX_POWERSAVING_PROFILE_PREAMBLE;   // 16
 }
 
 void MyMesh::begin() {
@@ -1002,7 +1014,7 @@ void MyMesh::begin() {
   addChannel("Public", PUBLIC_GROUP_PSK); // pre-configure public channel
   _store->loadChannels(this);
 
-  radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+  applyRadioParams();
   radio_driver.setTxPower(_prefs.tx_power_dbm);
   radio_driver.setRxBoostedGainMode(_prefs.rx_boosted_gain);
 
@@ -1447,7 +1459,7 @@ void MyMesh::handleCmdFrame(size_t len) {
       _prefs.setRepeatEn(repeat != 0);
       savePrefs();
 
-      radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+      applyRadioParams();
       MESH_DEBUG_PRINTLN("OK: CMD_SET_RADIO_PARAMS: f=%d, bw=%d, sf=%d, cr=%d", freq, bw, (uint32_t)sf,
                          (uint32_t)cr);
 
@@ -2181,6 +2193,17 @@ bool MyMesh::handleCommand(const char* command, uint32_t sender_timestamp, char*
   }
 #endif
 
+  // PowerSaving variant
+  if (strcmp(command, "powersaving on") == 0 || strcmp(command, "powersaving off") == 0) {
+    bool rxps_ok = setPowerSaving(strcmp(command, "powersaving on") == 0);
+    strcpy(reply, !isPowerSaving() ? "off" : rxps_ok ? "on" : "on (rxps unsupported)");
+    return true;
+  }
+  if (strcmp(command, "powersaving") == 0) {
+    strcpy(reply, isPowerSaving() ? "on" : "off");
+    return true;
+  }
+
   if (strcmp(command, "board") == 0) {
     strcpy(reply, board.getManufacturerName());
     return true;
@@ -2456,5 +2479,21 @@ bool MyMesh::advert(bool flood) {
 
 // To check if there is pending work
 bool MyMesh::hasPendingWork() const {
-  return _mgr->getOutboundTotal() > 0 || dirty_contacts_expiry != 0;
+  // PowerSaving variant: also busy mid-transmit and during noise-floor calibration
+  return _mgr->getOutboundTotal() > 0 || dirty_contacts_expiry != 0 || isTransmitting() ||
+         _prefs.getRadioPrefs()->isRxPowerSavingCalibrationActive();
+}
+
+// PowerSaving variant: turn power saving (and with it RXPS) on or off now
+bool MyMesh::setPowerSaving(bool on) {
+  _prefs.powersaving_enabled = on ? 1 : 0;
+  _prefs.rxps.enabled = on ? 1 : 0;
+  bool applied = _prefs.getRadioPrefs()->applyRxPowerSaving(_prefs.sf, _prefs.bw);
+  savePrefs();
+  return applied || !on;
+}
+
+void MyMesh::applyRadioParams() {
+  radio_driver.setParams(_prefs.freq, _prefs.bw, _prefs.sf, _prefs.cr);
+  _prefs.getRadioPrefs()->applyRxPowerSaving(_prefs.sf, _prefs.bw);   // PowerSaving variant
 }

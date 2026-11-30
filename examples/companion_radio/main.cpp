@@ -144,12 +144,14 @@ void setup() {
   DisplayDriver* disp = NULL;
   if (display.begin()) {
     disp = &display;
+  #ifndef UI_LVGL   // the LVGL UI shows its own boot splash; skip the text screen before it
     disp->startFrame();
-  #ifdef ST7789
+    #ifdef ST7789
     disp->setTextSize(2);
-  #endif
+    #endif
     disp->drawTextCentered(disp->width() / 2, 28, "Loading...");
     disp->endFrame();
+  #endif
   }
 #endif
 
@@ -305,6 +307,12 @@ void loop() {
   if (!the_mesh.hasPendingWork()) {
 #if defined(NRF52_PLATFORM)
     board.sleep(0); // nrf ignores seconds param, sleeps whenever possible
+#elif defined(ESP32_PLATFORM) && defined(ENABLE_USB_INTERFACE)
+    // PowerSaving variant: nothing to do, so let the idle task halt the CPU
+    // for a moment instead of spinning (no light sleep: it drops USB)
+    if (the_mesh.isPowerSaving() && !usb_serial_interface.isReadBusy() && !usb_serial_interface.isWriteBusy()) {
+      vTaskDelay(pdMS_TO_TICKS(10));
+    }
 #endif
   }
 

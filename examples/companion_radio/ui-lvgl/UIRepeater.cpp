@@ -148,7 +148,7 @@ static void rep_auto_cb(lv_event_t* e) {
 // the keyboard covers the lower screen: keep the field and checkbox above it
 static void repLoginLayout(bool kb_visible) {
   if (rep_pw_ta == NULL) return;
-  if (kb_visible) {
+  if (kb_visible && KB_ON_SCREEN) {   // physical keyboard: nothing to make room for
     lv_obj_add_flag(rep_hint_lbl, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(rep_login_btn, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(rep_flood_cb, LV_OBJ_FLAG_HIDDEN);

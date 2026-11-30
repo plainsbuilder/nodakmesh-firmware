@@ -276,7 +276,7 @@ static void radio_apply_cb(lv_event_t* e) {
   prefs()->cr = cr;
   prefs()->setRepeatEn(repeat_en);
   the_mesh.savePrefs();
-  radio_driver.setParams(prefs()->freq, prefs()->bw, prefs()->sf, prefs()->cr);
+  the_mesh.applyRadioParams();   // also re-times the RX duty cycle for the new SF/BW
 
   lv_obj_add_flag(radio_scr, LV_OBJ_FLAG_HIDDEN);
   settingsRefreshRows();
@@ -353,7 +353,7 @@ void settingsApplyPreset(int idx) {
   prefs()->sf = r->sf;
   prefs()->cr = r->cr;
   the_mesh.savePrefs();
-  radio_driver.setParams(prefs()->freq, prefs()->bw, prefs()->sf, prefs()->cr);
+  the_mesh.applyRadioParams();   // also re-times the RX duty cycle for the new SF/BW
   settingsRefreshRows();
 }
 

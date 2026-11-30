@@ -3,9 +3,11 @@
 // this one; UICommon.h is what they share.
 
 #include "UICommon.h"
+#include "UINav.h"
 #include "MapView.h"
 #include <esp_heap_caps.h>
 #include "SdCard.h"
+#include "DisplayFlush.h"
 #ifndef STANDALONE_NO_BT
   #include <BLEDevice.h>
 #endif
@@ -22,17 +24,6 @@ static void addchBuild();
 static void sleepShieldBuild();
 
 UITask* ui = NULL;   // singleton for LVGL callbacks
-
-static void lv_flush_cb(lv_display_t* disp, const lv_area_t* area, uint8_t* px_map) {
-  auto gfx = (lgfx::LGFX_Device*) lv_display_get_user_data(disp);
-  int w = area->x2 - area->x1 + 1;
-  int h = area->y2 - area->y1 + 1;
-  gfx->startWrite();
-  gfx->setAddrWindow(area->x1, area->y1, w, h);
-  gfx->pushPixels((uint16_t*) px_map, (uint32_t)w * h, true /* swap bytes */);
-  gfx->endWrite();
-  lv_display_flush_ready(disp);
-}
 
 static void lv_touch_cb(lv_indev_t* indev, lv_indev_data_t* data) {
   auto gfx = (lgfx::LGFX_Device*) lv_indev_get_user_data(indev);
@@ -89,7 +80,28 @@ void prefWriteInt(const char* path, int v) {
   File f = SPIFFS.open(path, "w");
   if (f) { f.print(v); f.close(); }
 }
+#ifdef SCREEN_OFF_CPU_PICKER
+// Settings: CPU speed while the screen is off. 80 = the normal floor.
+static const int SCREEN_OFF_MHZ_CHOICES[] = { 80, 40, 20, 10 };
+static int screen_off_mhz = 80;
+#endif
+
+#ifdef SCREEN_ON_AUTO_CPU
+static bool auto_cpu_pref = true;   // Settings: "Auto CPU speed" (screen on)
+#endif
+
 static void polishPrefsLoad() {
+#ifdef SCREEN_ON_AUTO_CPU
+  auto_cpu_pref = prefReadInt("/autocpu", 1) != 0;
+#endif
+#ifdef SCREEN_OFF_CPU_PICKER
+  int mhz = prefReadInt("/cpulow", 80);
+  if (mhz == 1) mhz = 40;   // the earlier on/off switch saved 1 for "on" (40 MHz)
+  screen_off_mhz = 80;
+  for (int v : SCREEN_OFF_MHZ_CHOICES) {
+    if (v == mhz) screen_off_mhz = v;
+  }
+#endif
   // only the dropdown values: a torn write could yield a near-zero timeout
   int off = prefReadInt("/autooff", -1);
   static const uint32_t valid_off[] = {30000, 60000, 120000, 300000, 0};
@@ -125,8 +137,9 @@ static void bleSlowAdvertising(bool slow) {
 #endif
 
 #ifdef HAS_PHYSICAL_KEYBOARD
-// Physical keys type into whichever on-screen keyboard is showing: its
-// textarea is the field being edited. The topmost visible one wins.
+// The field being edited is the one an on-screen keyboard is attached to:
+// the screens still "show" their keyboard while a field takes input, it's
+// just invisible on physical-keyboard boards. The topmost visible one wins.
 static lv_obj_t* visibleKeyboard(lv_obj_t* root) {
   lv_obj_t* found = NULL;
   lv_obj_tree_walk(root, [](lv_obj_t* obj, void* user) -> lv_obj_tree_walk_res_t {
@@ -139,27 +152,193 @@ static lv_obj_t* visibleKeyboard(lv_obj_t* root) {
   return found;
 }
 
-static void physicalKey(uint8_t key) {
+static lv_obj_t* activeKeyboard() {
   lv_obj_t* kb = visibleKeyboard(lv_layer_top());
-  if (kb == NULL) kb = visibleKeyboard(lv_screen_active());
-  if (kb == NULL) return;
-  lv_obj_t* ta = lv_keyboard_get_textarea(kb);
+  return kb != NULL ? kb : visibleKeyboard(lv_screen_active());
+}
 
-  if (key == '\r' || key == '\n') {
-    // same sequence as the on-screen OK key
-    if (lv_obj_send_event(kb, LV_EVENT_READY, NULL) == LV_RESULT_OK) {
-      lv_obj_send_event(ta, LV_EVENT_READY, NULL);
+// the text field taking input, and the keyboard attached to it (if any)
+static lv_obj_t* editTarget(lv_obj_t** kb_out) {
+  lv_obj_t* kb = activeKeyboard();
+  *kb_out = kb;
+  if (kb != NULL) return lv_keyboard_get_textarea(kb);
+  lv_obj_t* focused = navFocused();
+  if (focused != NULL && lv_obj_has_class(focused, &lv_textarea_class) && lv_obj_is_visible(focused)) {
+    return focused;
+  }
+  return NULL;
+}
+
+// same sequence as the on-screen OK key
+static void submitField(lv_obj_t* kb, lv_obj_t* ta) {
+  if (kb == NULL || lv_obj_send_event(kb, LV_EVENT_READY, NULL) == LV_RESULT_OK) {
+    lv_obj_send_event(ta, LV_EVENT_READY, NULL);
+  }
+}
+
+static void physicalKey(uint8_t key) {
+  lv_obj_t* kb = NULL;
+  lv_obj_t* ta = editTarget(&kb);
+
+  switch (nav::classifyKey(key, ta != NULL)) {
+    case nav::KeyAction::Submit: {
+      // some screens keep their keyboard up after the field loses focus; if
+      // the trackball has moved on to another widget (Cancel...), press that
+      lv_obj_t* f = navFocused();
+      bool focus_elsewhere = f != NULL && f != ta && lv_obj_is_visible(f) &&
+                             lv_obj_has_state(f, LV_STATE_FOCUS_KEY);
+      if (focus_elsewhere) navSelect();
+      else submitField(kb, ta);
+      break;
     }
-  } else if (key == 0x08) {
-    lv_textarea_delete_char(ta);
-  } else if (key >= 0x20 && key < 0x7F) {
-    lv_textarea_add_char(ta, (uint32_t) key);
+    case nav::KeyAction::Backspace:
+      lv_textarea_delete_char(ta);
+      break;
+    case nav::KeyAction::TypeChar:
+      if (ta == NULL) {
+        // nothing being edited: start typing into this screen's text field
+        // (focusing it runs the screen's own "field opened" handling)
+        navFocusObj(navFirstTextarea(navRoot()));
+        ta = editTarget(&kb);
+      }
+      if (ta != NULL) lv_textarea_add_char(ta, (uint32_t) key);
+      break;
+    case nav::KeyAction::Select:
+      navSelect();
+      break;
+    default:
+      break;
   }
 }
 #endif
 
+#ifdef HAS_TRACKBALL
+// the ball pulses several times per notch; at 1 pulse/step it raced
+#ifndef TRACKBALL_PULSES_PER_STEP
+  #define TRACKBALL_PULSES_PER_STEP 3
+#endif
+#ifndef TRACKBALL_MIN_STEP_MS
+  #define TRACKBALL_MIN_STEP_MS 40
+#endif
+#ifndef TRACKBALL_LONG_PRESS_MS
+  #define TRACKBALL_LONG_PRESS_MS 700
+#endif
+
+static nav::TrackballSteps tb_steps(TRACKBALL_PULSES_PER_STEP, TRACKBALL_MIN_STEP_MS);
+static nav::ClickTracker tb_click(TRACKBALL_LONG_PRESS_MS);
+
+// trackball click: submits the field when the field itself has focus,
+// otherwise presses the focused widget (button, row, switch, tab...)
+static void trackballSelect() {
+  lv_obj_t* kb = NULL;
+  lv_obj_t* ta = editTarget(&kb);
+  if (ta != NULL && navFocused() == ta) {
+    submitField(kb, ta);
+  } else {
+    navSelect();
+  }
+}
+
+// Rolls move the focus, a short click selects, a long press locks. Returns
+// true when the screen lock should toggle (long press, or any press while
+// the screen is off).
+static bool trackballPoll(bool asleep) {
+  static bool was_pressed = false;
+  TrackballPulses p = board.readTrackball();
+  bool pressed = board.readWakeButton();
+  bool press_edge = pressed && !was_pressed;
+  was_pressed = pressed;
+  nav::Click click = tb_click.update(pressed, millis());
+
+  if (asleep) {
+    tb_steps.clear();   // rolling in a pocket doesn't wake it
+    if (press_edge) {
+      tb_click.suppressCurrent();   // this press only wakes the screen
+      return true;
+    }
+    return false;
+  }
+
+  if (click == nav::Click::Long) return true;
+  if (click == nav::Click::Short) trackballSelect();
+
+  tb_steps.add(p.up, p.down, p.left, p.right);
+  bool rolled = false;
+  nav::Dir d = tb_steps.next(millis());   // at most one step per poll
+  if (d != nav::Dir::None) {
+    navAction(nav::mapDir(d, navFocusKind()));
+    rolled = true;
+  }
+  if (rolled || pressed) lv_display_trigger_activity(NULL);   // counts toward auto-off
+  return false;
+}
+#endif
+
+// ---- CPU clock while the screen is off ----
+// Nothing renders while the screen sleeps, so the CPU drops to 80 MHz. Boards
+// with SCREEN_OFF_CPU_PICKER can go lower (Settings picker): interrupts,
+// keyboard/trackball polling and the radio keep working, but the S3's USB
+// serial needs >= 80 MHz, so it only drops while no computer is attached.
+#ifdef SCREEN_OFF_CPU_PICKER
+// from ESP-IDF esp_private/spi_flash_os.h (that header doesn't compile as C++)
+extern "C" void spi_timing_change_speed_mode_cache_safe(bool switch_down);
+
+// speed to run at with the screen off, given the picker and USB
+static uint32_t screenOffMhz() {
+#if ARDUINO_USB_MODE && !defined(LOWCPU_TEST_IGNORE_USB)
+  if (HWCDC::isPlugged()) return 80;   // host sending USB frames: keep serial alive
+#endif
+  return (uint32_t) screen_off_mhz;
+}
+
+// Below 80 MHz the CPU runs from the crystal instead of the PLL. The octal
+// PSRAM / flash bus is timing-tuned for the PLL clock, and changing speed
+// under it crashes the chip (it rebooted on screen lock). Do what ESP-IDF's
+// power manager does: drop the memory bus to its low-speed timing before
+// leaving the PLL, and restore it after coming back.
+static void setCpuMhzSafe(uint32_t mhz) {
+  uint32_t cur = getCpuFrequencyMhz();
+  if (cur == mhz) return;
+  bool to_xtal = mhz < 80;
+  bool from_xtal = cur < 80;
+  if (to_xtal && !from_xtal) spi_timing_change_speed_mode_cache_safe(true);
+  setCpuFrequencyMhz(mhz);
+  if (from_xtal && !to_xtal) spi_timing_change_speed_mode_cache_safe(false);
+}
+#else
+static void setCpuMhzSafe(uint32_t mhz) {
+  if (getCpuFrequencyMhz() != mhz) setCpuFrequencyMhz(mhz);
+}
+#endif
+
+static bool screen_is_off = false;
+
+#ifdef SCREEN_ON_AUTO_CPU
+// Screen on: 240 MHz while in use, 80 MHz after a few seconds without input.
+// Both speeds run off the PLL (APB stays 80 MHz), so switching is instant and
+// needs none of the memory-bus retiming the crystal speeds do.
+#ifndef SCREEN_ON_IDLE_MS
+  #define SCREEN_ON_IDLE_MS 3000
+#endif
+
+// call right before rendering, so input from the last pass draws at 240 MHz
+static void screenOnCpuTick() {
+  if (screen_is_off) return;
+  bool idle = auto_cpu_pref && lv_display_get_inactive_time(NULL) > SCREEN_ON_IDLE_MS;
+  setCpuMhzSafe(idle ? 80 : 240);
+}
+#endif
+
 static void screenPower(bool asleep) {
-  setCpuFrequencyMhz(asleep ? 80 : 240);
+  screen_is_off = asleep;
+  uint32_t mhz = 240;
+  if (asleep) {
+    mhz = 80;
+#ifdef SCREEN_OFF_CPU_PICKER
+    mhz = screenOffMhz();
+#endif
+  }
+  setCpuMhzSafe(mhz);
 }
 
 static uint32_t autoOffMs() { return auto_off_ms == 0 ? 0x7FFFFFFFu : auto_off_ms; }
@@ -455,6 +634,37 @@ static void gpsWatchdogTick() {
   }
 }
 
+static void powersave_switch_cb(lv_event_t* e) {
+  auto sw = (lv_obj_t*) lv_event_get_target(e);
+  bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
+  bool rxps_ok = the_mesh.setPowerSaving(on);   // applies the RX duty cycle now and saves
+  ui->showToast(!on ? "Power saving off"
+                : rxps_ok ? "Power saving on"
+                : "Power saving on (radio can't duty-cycle)");
+}
+
+#ifdef SCREEN_OFF_CPU_PICKER
+static void cpu_off_dd_cb(lv_event_t* e) {
+  auto dd = (lv_obj_t*) lv_event_get_target(e);
+  uint32_t idx = lv_dropdown_get_selected(dd);
+  if (idx >= sizeof(SCREEN_OFF_MHZ_CHOICES) / sizeof(SCREEN_OFF_MHZ_CHOICES[0])) return;
+  screen_off_mhz = SCREEN_OFF_MHZ_CHOICES[idx];
+  prefWriteInt("/cpulow", screen_off_mhz);
+  char msg[56];
+  snprintf(msg, sizeof(msg), "CPU %d MHz when the screen is off", screen_off_mhz);
+  ui->showToast(msg);
+}
+#endif
+
+#ifdef SCREEN_ON_AUTO_CPU
+static void auto_cpu_switch_cb(lv_event_t* e) {
+  auto sw = (lv_obj_t*) lv_event_get_target(e);
+  auto_cpu_pref = lv_obj_has_state(sw, LV_STATE_CHECKED);
+  prefWriteInt("/autocpu", auto_cpu_pref ? 1 : 0);
+  ui->showToast(auto_cpu_pref ? "CPU 80 MHz when idle, 240 when in use" : "CPU stays at 240 MHz with the screen on");
+}
+#endif
+
 static void gps_switch_cb(lv_event_t* e) {
   auto sw = (lv_obj_t*) lv_event_get_target(e);
   bool on = lv_obj_has_state(sw, LV_STATE_CHECKED);
@@ -491,26 +701,15 @@ void UITask::begin(DisplayDriver* display_drv, SensorManager* sensors, NodePrefs
   auto gfx = display.lgfxDevice();   // concrete display from target.h
 
   lv_display_t* disp = lv_display_create(320, 240);
-  lv_display_set_user_data(disp, gfx);
-  lv_display_set_flush_cb(disp, lv_flush_cb);
-
-  const uint32_t buf_sz = 320 * 60 * 2;   // 60-line partial buffers
-  uint8_t* buf1 = (uint8_t*) heap_caps_malloc(buf_sz, MALLOC_CAP_SPIRAM);
-  uint8_t* buf2 = (uint8_t*) heap_caps_malloc(buf_sz, MALLOC_CAP_SPIRAM);
-  if (buf1 == NULL) {   // PSRAM exhausted: fall back to internal RAM, single buffer
-    buf1 = (uint8_t*) heap_caps_malloc(buf_sz, MALLOC_CAP_8BIT);
-    buf2 = NULL;
-  }
-  if (buf1 == NULL) {
-    Serial.println("FATAL: no memory for LVGL framebuffers");
-    while (true) { delay(1000); }   // halt visibly rather than crash on flush
-  }
-  lv_display_set_buffers(disp, buf1, buf2, buf_sz, LV_DISPLAY_RENDER_MODE_PARTIAL);
+  displayFlushBegin(disp, gfx);   // draw buffers + flush (DisplayFlush.cpp)
 
   lv_indev_t* indev = lv_indev_create();
   lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
   lv_indev_set_user_data(indev, gfx);
   lv_indev_set_read_cb(indev, lv_touch_cb);
+#if defined(HAS_TRACKBALL) || defined(HAS_PHYSICAL_KEYBOARD)
+  navBegin();   // keypad input device + focus group for trackball / Enter
+#endif
 
   lv_theme_default_init(disp, lv_color_hex(COL_ACCENT), lv_color_hex(COL_ACCENT_D),
                         true /* dark */, &fa_icons_14);
@@ -522,6 +721,7 @@ void UITask::begin(DisplayDriver* display_drv, SensorManager* sensors, NodePrefs
   sleepShieldBuild();
   buildPolishOverlays();   // wizard / about / banner / channel options
   buildSplash();
+  kbGhostAll();   // physical-keyboard boards: on-screen keyboards never draw
   display.lgfxDevice()->setBrightness(brightRaw());   // apply stored brightness
   refreshChatsTab();
   refreshContactsTab();
@@ -794,6 +994,54 @@ void UITask::buildSettingsTab(lv_obj_t* parent) {
   lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -4, 0);
   if (_node_prefs && _node_prefs->gps_enabled) lv_obj_add_state(sw, LV_STATE_CHECKED);
   lv_obj_add_event_cb(sw, gps_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+  // IoTThinks PowerSaving: RX duty cycle + idle CPU yield
+  row = lv_obj_create(parent);
+  lv_obj_set_size(row, LV_PCT(100), 36);
+  lv_obj_set_style_bg_color(row, lv_color_hex(COL_CARD), 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  lbl = lv_label_create(row);
+  lv_label_set_text(lbl, LV_SYMBOL_CHARGE " Power saving");
+  lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 4, 0);
+  sw = lv_switch_create(row);
+  lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -4, 0);
+  if (the_mesh.isPowerSaving()) lv_obj_add_state(sw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(sw, powersave_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+
+#ifdef SCREEN_OFF_CPU_PICKER
+  row = lv_obj_create(parent);
+  lv_obj_set_size(row, LV_PCT(100), 40);
+  lv_obj_set_style_bg_color(row, lv_color_hex(COL_CARD), 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  lbl = lv_label_create(row);
+  lv_label_set_text(lbl, LV_SYMBOL_EYE_CLOSE " CPU, screen off");
+  lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 4, 0);
+  lv_obj_t* cpu_dd = lv_dropdown_create(row);
+  lv_obj_set_size(cpu_dd, 140, 32);
+  lv_obj_align(cpu_dd, LV_ALIGN_RIGHT_MID, -4, 0);
+  lv_dropdown_set_options(cpu_dd, "80 MHz (normal)\n40 MHz\n20 MHz\n10 MHz");
+  for (uint32_t i = 0; i < sizeof(SCREEN_OFF_MHZ_CHOICES) / sizeof(SCREEN_OFF_MHZ_CHOICES[0]); i++) {
+    if (SCREEN_OFF_MHZ_CHOICES[i] == screen_off_mhz) lv_dropdown_set_selected(cpu_dd, i);
+  }
+  lv_obj_add_event_cb(cpu_dd, cpu_off_dd_cb, LV_EVENT_VALUE_CHANGED, NULL);
+#endif
+
+#ifdef SCREEN_ON_AUTO_CPU
+  row = lv_obj_create(parent);
+  lv_obj_set_size(row, LV_PCT(100), 36);
+  lv_obj_set_style_bg_color(row, lv_color_hex(COL_CARD), 0);
+  lv_obj_set_style_border_width(row, 0, 0);
+  lv_obj_remove_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+  lbl = lv_label_create(row);
+  lv_label_set_text(lbl, LV_SYMBOL_LOOP " Auto CPU speed");
+  lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 4, 0);
+  sw = lv_switch_create(row);
+  lv_obj_align(sw, LV_ALIGN_RIGHT_MID, -4, 0);
+  if (auto_cpu_pref) lv_obj_add_state(sw, LV_STATE_CHECKED);
+  lv_obj_add_event_cb(sw, auto_cpu_switch_cb, LV_EVENT_VALUE_CHANGED, NULL);
+#endif
 
 #ifndef STANDALONE_NO_BT
   row = lv_obj_create(parent);
@@ -1161,7 +1409,34 @@ void UITask::shutdown(bool restart) {
   else _board->powerOff();
 }
 
+#ifdef UI_PERF_BENCH
+// Dev bench (-D UI_PERF_BENCH): full-screen redraws timed at 240 and 80 MHz, printed on USB serial.
+static void perfBench() {
+  static uint32_t next_at = 12000;
+  static int run = 0;
+  if (run >= 10 || millis() < next_at || screen_is_off) return;
+  next_at = millis() + 1500;
+  uint32_t mhz = (run & 1) ? 80 : 240;
+  setCpuMhzSafe(mhz);
+  perf_flush_us = 0;
+  lv_obj_invalidate(lv_screen_active());
+  uint32_t t0 = micros();
+  lv_refr_now(NULL);
+  uint32_t dt = micros() - t0;
+  Serial.printf("PERF run=%d mhz=%u redraw_us=%u flush_us=%u dma_free=%u\n", run, (unsigned) mhz,
+                (unsigned) dt, (unsigned) perf_flush_us,
+                (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+  run++;
+}
+#endif
+
 void UITask::loop() {
+#ifdef UI_PERF_BENCH
+  perfBench();
+#endif
+#ifdef SCREEN_ON_AUTO_CPU
+  screenOnCpuTick();
+#endif
   lv_timer_handler();
   chatStoreFlushLoop();
 
@@ -1187,37 +1462,66 @@ void UITask::loop() {
     _next_status_refresh = millis() + 2000;
   }
 
+#ifdef HAS_PHYSICAL_KEYBOARD
+  uint8_t kb_key = board.readKeyboard();   // read every pass, even with the screen off
+#endif
+
 #ifdef HAS_WAKE_BUTTON
-  // WAKE button (L2: top edge, T-Deck: trackball click): toggles screen lock
+  // WAKE button toggles screen lock. L2: the top-edge button, on press.
+  // T-Deck: the trackball click; short click selects, holding it locks.
+  bool lock_toggle = false;
+#ifdef HAS_TRACKBALL
+  if (millis() > _next_wake_poll) {
+    _next_wake_poll = millis() + 15;
+    lock_toggle = trackballPoll(_display_asleep);
+  }
+#else
   if (millis() > _next_wake_poll) {
     _next_wake_poll = millis() + 150;
     bool pressed = board.readWakeButton();
-    if (pressed && !_wake_prev) {
-      if (_display_asleep) {
-        screenPower(false);
-        display.lgfxDevice()->setBrightness(brightRaw());
-        bright_dimmed = false;
-        lv_obj_add_flag(sleep_shield, LV_OBJ_FLAG_HIDDEN);
-        lv_display_trigger_activity(NULL);
-        _display_asleep = false;
-      } else {
-        display.lgfxDevice()->setBrightness(0);
-        bright_dimmed = false;
-        lv_obj_remove_flag(sleep_shield, LV_OBJ_FLAG_HIDDEN);
-        _display_asleep = true;
-        _lock_grace = millis() + 1200;
-        screenPower(true);
-      }
-    }
+    lock_toggle = pressed && !_wake_prev;
     _wake_prev = pressed;
+  }
+#endif
+#ifdef HAS_PHYSICAL_KEYBOARD
+  // any key wakes the screen (that key isn't typed, like the waking tap)
+  if (kb_key != 0 && _display_asleep && millis() > _lock_grace) {
+    lock_toggle = true;
+    kb_key = 0;
+  }
+#endif
+  if (lock_toggle) {
+    if (_display_asleep) {
+      screenPower(false);
+      display.lgfxDevice()->setBrightness(brightRaw());
+      bright_dimmed = false;
+      lv_obj_add_flag(sleep_shield, LV_OBJ_FLAG_HIDDEN);
+      lv_display_trigger_activity(NULL);
+      _display_asleep = false;
+    } else {
+      display.lgfxDevice()->setBrightness(0);
+      bright_dimmed = false;
+      lv_obj_remove_flag(sleep_shield, LV_OBJ_FLAG_HIDDEN);
+      _display_asleep = true;
+      _lock_grace = millis() + 1200;
+      screenPower(true);
+    }
   }
 #endif
 
 #ifdef HAS_PHYSICAL_KEYBOARD
-  uint8_t key = board.readKeyboard();
-  if (key != 0 && !_display_asleep) {
+  if (kb_key != 0 && !_display_asleep) {
     lv_display_trigger_activity(NULL);   // typing counts as activity for auto-off
-    physicalKey(key);
+    physicalKey(kb_key);
+  }
+#endif
+
+#ifdef SCREEN_OFF_CPU_PICKER
+  // screen off: follow USB plug/unplug and the Settings toggle
+  static unsigned long next_cpu_check = 0;
+  if (screen_is_off && millis() > next_cpu_check) {
+    next_cpu_check = millis() + 2000;
+    screenPower(true);   // no-op unless the target speed changed
   }
 #endif
 

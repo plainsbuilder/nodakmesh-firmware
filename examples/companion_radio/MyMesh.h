@@ -215,6 +215,15 @@ public:
   // To check if there is pending work
   bool hasPendingWork() const;
 
+  // PowerSaving variant: power saving + RX duty cycle on/off, applied and
+  // saved. Returns false when RXPS was asked for but the radio can't do it.
+  bool setPowerSaving(bool on);
+  bool isPowerSaving() const { return _prefs.powersaving_enabled != 0; }
+
+  // push freq/bw/sf/cr from prefs to the radio; RXPS timing depends on SF/BW,
+  // so it is recomputed here too. Use this wherever radio params change.
+  void applyRadioParams();
+
   bool isValidClientRepeatFreq(uint32_t f) const;
 
   // helpers, short-cuts
